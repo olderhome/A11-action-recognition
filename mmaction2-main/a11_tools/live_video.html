@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A11 边播边推理</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg:#101417; --surface:#1a2024; --surface2:#222a2f; --line:#344047;
+      --text:#f1f4f5; --muted:#a8b2b9; --teal:#37b7a5; --orange:#df8e3b;
+      --red:#ef6b6b;
+    }
+    * { box-sizing:border-box; }
+    body {
+      margin:0; color:var(--text); font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;
+      background:radial-gradient(circle at 10% 0%,rgba(55,183,165,.13),transparent 30rem),
+                 radial-gradient(circle at 95% 0%,rgba(223,142,59,.11),transparent 28rem),var(--bg);
+    }
+    .shell { max-width:1380px; margin:0 auto; padding:28px 22px 44px; }
+    .topbar { display:flex; justify-content:space-between; gap:20px; align-items:flex-start; }
+    h1 { margin:0; font-size:clamp(28px,4vw,44px); letter-spacing:-.04em; }
+    .subtitle { color:var(--muted); margin-top:8px; max-width:850px; }
+    nav { display:flex; gap:8px; flex-wrap:wrap; }
+    nav a, button {
+      color:var(--text); border:1px solid var(--line); background:var(--surface2);
+      border-radius:10px; padding:10px 15px; text-decoration:none; cursor:pointer; font:inherit;
+    }
+    nav a.active { border-color:var(--teal); color:var(--teal); }
+    .layout { display:grid; grid-template-columns:300px minmax(0,1fr); gap:18px; margin-top:24px; }
+    .panel { border:1px solid var(--line); background:rgba(26,32,36,.9); border-radius:16px; }
+    .panel-inner { padding:18px; }
+    h2 { margin:0 0 12px; font-size:17px; font-weight:500; }
+    .cases { display:grid; gap:9px; }
+    .case { text-align:left; width:100%; background:var(--surface2); }
+    .case.selected { border-color:var(--teal); background:rgba(55,183,165,.12); }
+    .case small { display:block; color:var(--muted); margin-top:4px; }
+    .actions { display:flex; gap:9px; margin-top:16px; flex-wrap:wrap; }
+    button.primary { background:var(--teal); color:#06211c; border-color:var(--teal); font-weight:600; }
+    button.stop { background:var(--red); border-color:var(--red); color:#250a0a; font-weight:600; }
+    button:disabled { opacity:.45; cursor:not-allowed; }
+    .stage { min-height:540px; display:grid; place-items:center; overflow:hidden; background:#090c0e; }
+    #stream { display:none; width:100%; height:auto; }
+    #placeholder { color:var(--muted); text-align:center; padding:60px 20px; }
+    .note { color:var(--muted); font-size:13px; margin-top:12px; }
+    .error { color:var(--red); margin-top:10px; white-space:pre-wrap; }
+    @media (max-width:900px) {
+      .topbar { display:block; } nav { margin-top:16px; }
+      .layout { grid-template-columns:1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div>
+        <h1>边播边持续推理</h1>
+        <div class="subtitle">
+          视频按原速度播放；后台取最近 64 帧组成滑动时间窗，每隔约 0.8 秒重新运行两条路线，
+          最新 Top-1、置信度与推理耗时持续叠加在画面上。
+        </div>
+      </div>
+      <nav>
+        <a href="/">批量对照</a>
+        <a class="active" href="/live">边播边推理</a>
+        <a href="/dataset">数据集批量</a>
+        <a href="/memory">训练显存</a>
+      </nav>
+    </header>
+
+    <section class="layout">
+      <aside class="panel">
+        <div class="panel-inner">
+          <h2>选择演示视频</h2>
+          <div class="cases" id="cases"></div>
+          <div class="actions">
+            <button class="primary" id="start" disabled>开始播放与推理</button>
+            <button class="stop" id="stop" disabled>停止</button>
+          </div>
+          <div class="note">
+            视频会循环播放。第一次推理需要收集完整的滑动窗口；之后标签会在播放过程中自动更新。
+          </div>
+          <div class="error" id="error"></div>
+        </div>
+      </aside>
+
+      <section class="panel stage">
+        <div id="placeholder">
+          <strong>选择视频并点击“开始播放与推理”</strong><br>
+          左侧为 TSN 二维时序聚合，右侧为 R(2+1)D 轻量三维卷积。
+        </div>
+        <img id="stream" alt="持续推理视频流">
+      </section>
+    </section>
+  </main>
+
+  <script>
+    const state = { cases: [], selected: null, running: false };
+    const cases = document.getElementById('cases');
+    const start = document.getElementById('start');
+    const stop = document.getElementById('stop');
+    const stream = document.getElementById('stream');
+    const placeholder = document.getElementById('placeholder');
+    const error = document.getElementById('error');
+
+    const esc = value => String(value).replace(/[&<>"']/g, char => ({
+      '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+    })[char]);
+
+    function renderCases() {
+      cases.innerHTML = state.cases.map(item => `
+        <button class="case ${item.id === state.selected ? 'selected' : ''}" data-id="${esc(item.id)}">
+          ${esc(item.title)}
+          <small>${esc(item.reference || '实时/未知标签')}</small>
+        </button>
+      `).join('');
+      document.querySelectorAll('.case').forEach(button => {
+        button.addEventListener('click', () => {
+          if (state.running) return;
+          state.selected = button.dataset.id;
+          renderCases();
+          start.disabled = false;
+        });
+      });
+    }
+
+    function stopStream() {
+      state.running = false;
+      stream.src = '';
+      stream.style.display = 'none';
+      placeholder.style.display = 'block';
+      start.disabled = !state.selected;
+      stop.disabled = true;
+      renderCases();
+    }
+
+    function startStream() {
+      if (!state.selected) return;
+      error.textContent = '';
+      state.running = true;
+      const url = `/api/live-stream?case_id=${encodeURIComponent(state.selected)}&loop=1`;
+      stream.src = `${url}&t=${Date.now()}`;
+      stream.style.display = 'block';
+      placeholder.style.display = 'none';
+      start.disabled = true;
+      stop.disabled = false;
+      renderCases();
+    }
+
+    start.addEventListener('click', startStream);
+    stop.addEventListener('click', stopStream);
+
+    async function initialize() {
+      try {
+        const data = await fetch('/api/testcases').then(response => response.json());
+        state.cases = data.cases;
+        state.selected = state.cases.find(item => item.id === 'ucf_archery')?.id
+          || state.cases[0]?.id || null;
+        renderCases();
+        start.disabled = !state.selected;
+      } catch (err) {
+        error.textContent = `无法读取演示视频：${err.message}`;
+      }
+    }
+    initialize();
+  </script>
+</body>
+</html>

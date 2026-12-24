@@ -1,5 +1,7 @@
 param(
-    [string]$Device = "auto"
+    [string]$Device = "auto",
+    [ValidateSet("dashboard", "live", "dataset", "memory")]
+    [string]$Page = "dashboard"
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,7 +12,14 @@ $python = Resolve-A11Python -ProjectRoot $projectRoot
 $app = Join-Path $projectRoot "mmaction2-main\a11_tools\comparison_app.py"
 $logDir = Join-Path $projectRoot "outputs\comparison_server"
 $pidFile = Join-Path $logDir "server.pid"
-$url = "http://127.0.0.1:7860"
+$baseUrl = "http://127.0.0.1:7860"
+$pagePath = switch ($Page) {
+    "live" { "/live" }
+    "dataset" { "/dataset" }
+    "memory" { "/memory" }
+    default { "/" }
+}
+$url = "$baseUrl$pagePath"
 
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
@@ -37,7 +46,7 @@ if (-not $running) {
 $ready = $false
 for ($attempt = 0; $attempt -lt 30; $attempt++) {
     try {
-        $health = Invoke-RestMethod -Uri "$url/api/health" -TimeoutSec 2
+        $health = Invoke-RestMethod -Uri "$baseUrl/api/health" -TimeoutSec 2
         if ($health.ok) {
             $ready = $true
             break

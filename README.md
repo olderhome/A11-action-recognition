@@ -122,6 +122,19 @@ powershell -ExecutionPolicy Bypass -File .\run_comparison_app.ps1
 仓库内置 5 个小型 UCF101 演示片段，位于 `demo/test_cases/`。这些视频只用于
 验证两条路线和界面，不参与正式精度评估。
 
+用于录屏的扩展入口：
+
+```powershell
+# 视频边播放边持续推理，右侧信息栏实时刷新
+powershell -ExecutionPolicy Bypass -File .\run_live_demo.ps1
+
+# UCF101 官方测试集或完整 13,320 视频批量推理
+powershell -ExecutionPolicy Bypass -File .\run_dataset_batch.ps1
+
+# 训练时实时查看 GPU 显存、allocated、reserved 和 2 GiB 门禁
+powershell -ExecutionPolicy Bypass -File .\run_memory_monitor.ps1
+```
+
 ## 实验原则
 
 - 所有路线使用 UCF101 split 1。

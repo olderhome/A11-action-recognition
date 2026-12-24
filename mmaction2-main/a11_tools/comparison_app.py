@@ -7,7 +7,7 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import cv2
 import numpy as np
@@ -15,6 +15,14 @@ import torch
 from mmengine import Config
 
 from mmaction.apis import inference_recognizer, init_recognizer
+try:
+    from .dataset_batch import DatasetBatchManager
+    from .live_video import stream_mjpeg
+    from .runtime_memory import MemorySampler
+except ImportError:
+    from dataset_batch import DatasetBatchManager
+    from live_video import stream_mjpeg
+    from runtime_memory import MemorySampler
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +33,9 @@ CAMERA_ROOT = OUTPUT_ROOT / 'camera_tests'
 TEST_CASE_ROOT = PROJECT_ROOT / 'demo/test_cases'
 LABEL_FILE = REPO_ROOT / 'tools/data/kinetics/label_map_k400.txt'
 ASSET_FILE = Path(__file__).with_name('comparison_app.html')
+LIVE_ASSET_FILE = Path(__file__).with_name('live_video.html')
+MEMORY_ASSET_FILE = Path(__file__).with_name('memory_monitor.html')
+DATASET_ASSET_FILE = Path(__file__).with_name('dataset_batch.html')
 
 ROUTES = {
     'tsn_2d': {
@@ -75,6 +86,12 @@ def validate_assets():
         missing.append(LABEL_FILE)
     if not ASSET_FILE.exists():
         missing.append(ASSET_FILE)
+    if not LIVE_ASSET_FILE.exists():
+        missing.append(LIVE_ASSET_FILE)
+    if not MEMORY_ASSET_FILE.exists():
+        missing.append(MEMORY_ASSET_FILE)
+    if not DATASET_ASSET_FILE.exists():
+        missing.append(DATASET_ASSET_FILE)
     for route in ROUTES.values():
         if not route['config'].exists():
             missing.append(route['config'])
@@ -219,6 +236,7 @@ class ComparisonModels:
         self.models = {}
         self.metadata = {}
         self.lock = threading.Lock()
+        self.inference_lock = threading.Lock()
 
     def ensure_loaded(self):
         with self.lock:
@@ -251,14 +269,15 @@ class ComparisonModels:
         model = self.models[route_key]
         timings = []
         result = None
-        for _ in range(3):
-            if self.device.startswith('cuda'):
-                torch.cuda.synchronize()
-            start = time.perf_counter()
-            result = inference_recognizer(model, str(video_path))
-            if self.device.startswith('cuda'):
-                torch.cuda.synchronize()
-            timings.append(time.perf_counter() - start)
+        with self.inference_lock:
+            for _ in range(3):
+                if self.device.startswith('cuda'):
+                    torch.cuda.synchronize()
+                start = time.perf_counter()
+                result = inference_recognizer(model, str(video_path))
+                if self.device.startswith('cuda'):
+                    torch.cuda.synchronize()
+                timings.append(time.perf_counter() - start)
         scores = result.pred_score.detach().float().cpu().numpy()
         return top5_from_scores(scores, self.labels), statistics.median(timings)
 
@@ -386,6 +405,9 @@ class Application:
     def __init__(self, device):
         self.models = ComparisonModels(device)
         self.run_lock = threading.Lock()
+        self.live_lock = threading.Lock()
+        self.memory_sampler = MemorySampler()
+        self.dataset_batch = DatasetBatchManager(self.models)
         OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
         RESULT_ROOT.mkdir(parents=True, exist_ok=True)
 
@@ -419,6 +441,40 @@ class Application:
                 'elapsed_seconds': elapsed,
             }
             return result
+
+    def live_stream(self, case_id, loop=True):
+        case = self.find_case(case_id)
+        if not self.live_lock.acquire(blocking=False):
+            raise RuntimeError(
+                'A live inference stream is already running. '
+                'Stop it before starting another one.')
+
+        def guarded_stream():
+            try:
+                yield from stream_mjpeg(
+                    self.models,
+                    case['path'],
+                    loop=loop,
+                )
+            finally:
+                self.live_lock.release()
+
+        return guarded_stream()
+
+    def memory(self):
+        return self.memory_sampler.snapshot()
+
+    def dataset_info(self):
+        return self.dataset_batch.info()
+
+    def dataset_batch_start(self, source, limit):
+        return self.dataset_batch.start(source, limit)
+
+    def dataset_batch_status(self, job_id=None):
+        return self.dataset_batch.status(job_id)
+
+    def dataset_batch_cancel(self, job_id=None):
+        return self.dataset_batch.cancel(job_id)
 
     def history(self):
         records = []
@@ -457,14 +513,19 @@ def make_handler(app):
             return json.loads(self.rfile.read(length))
 
         def do_GET(self):
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
             if path in ('/', '/index.html'):
-                data = ASSET_FILE.read_bytes()
-                self.send_response(200)
-                self.send_header('Content-Type', 'text/html; charset=utf-8')
-                self.send_header('Content-Length', str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                self._html(ASSET_FILE)
+                return
+            if path == '/live':
+                self._html(LIVE_ASSET_FILE)
+                return
+            if path == '/memory':
+                self._html(MEMORY_ASSET_FILE)
+                return
+            if path == '/dataset':
+                self._html(DATASET_ASSET_FILE)
                 return
             if path == '/api/testcases':
                 self._json({'cases': app.testcases()})
@@ -481,6 +542,46 @@ def make_handler(app):
                         if torch.cuda.is_available() else None),
                 })
                 return
+            if path == '/api/memory':
+                self._json(app.memory())
+                return
+            if path == '/api/dataset-info':
+                self._json(app.dataset_info())
+                return
+            if path == '/api/dataset-batch/status':
+                query = parse_qs(parsed.query)
+                job_id = query.get('job_id', [None])[0]
+                self._json(app.dataset_batch_status(job_id))
+                return
+            if path == '/api/live-stream':
+                query = parse_qs(parsed.query)
+                case_id = query.get('case_id', [''])[0]
+                loop = query.get('loop', ['1'])[0] != '0'
+                try:
+                    frames = app.live_stream(case_id, loop=loop)
+                except Exception as error:
+                    self._json({'error': str(error)}, status=500)
+                    return
+                self.send_response(200)
+                self.send_header(
+                    'Content-Type',
+                    'multipart/x-mixed-replace; boundary=frame')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                try:
+                    for part in frames:
+                        self.wfile.write(part)
+                        self.wfile.flush()
+                except (
+                        BrokenPipeError,
+                        ConnectionResetError,
+                        ConnectionAbortedError):
+                    pass
+                finally:
+                    frames.close()
+                    self.close_connection = True
+                return
             self._json({'error': 'Not found'}, status=404)
 
         def do_POST(self):
@@ -495,12 +596,31 @@ def make_handler(app):
                         camera_id=int(body.get('camera_id', 0)),
                         duration=float(body.get('duration', 4.0))))
                     return
+                if path == '/api/dataset-batch/start':
+                    self._json(app.dataset_batch_start(
+                        source=body.get('source', 'test'),
+                        limit=int(body.get('limit', 30)),
+                    ))
+                    return
+                if path == '/api/dataset-batch/cancel':
+                    self._json(app.dataset_batch_cancel(
+                        job_id=body.get('job_id')))
+                    return
                 self._json({'error': 'Not found'}, status=404)
             except Exception as error:
                 self._json({'error': str(error)}, status=500)
 
         def log_message(self, message, *args):
             print(f'[server] {message % args}')
+
+        def _html(self, asset):
+            data = asset.read_bytes()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(data)
 
     return Handler
 

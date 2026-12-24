@@ -9,5 +9,5 @@
   "validation_class_groups": 202,
   "test_class_groups": 707,
   "group_overlap": 0,
-  "video_root": "C:\\Users\\Administrator\\Desktop\\资料\\A11题\\mmaction2-main\\data\\ucf101\\videos"
+  "video_root": "mmaction2-main\\data\\ucf101\\videos"
 }

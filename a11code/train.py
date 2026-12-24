@@ -86,6 +86,42 @@ def make_loader(dataset, batch_size, shuffle, num_workers):
         generator=generator)
 
 
+def write_memory_live(
+        run_dir,
+        args,
+        run_name,
+        epoch,
+        step,
+        steps_per_epoch,
+        status='running'):
+    """Write current PyTorch memory so the monitor can update during a run."""
+    payload = {
+        'timestamp': datetime.now().isoformat(timespec='seconds'),
+        'status': status,
+        'epoch': epoch,
+        'step': step,
+        'steps_per_epoch': steps_per_epoch,
+        'model': args.model,
+        'sampling': args.sampling,
+        'seed': args.seed,
+        'run_name': run_name,
+        'run_dir': str(run_dir),
+        'budget_mib': args.budget_mib,
+        'allocated_mib': torch.cuda.memory_allocated() / (1024**2),
+        'reserved_mib': torch.cuda.memory_reserved() / (1024**2),
+        'max_allocated_mib': (
+            torch.cuda.max_memory_allocated() / (1024**2)),
+        'max_reserved_mib': (
+            torch.cuda.max_memory_reserved() / (1024**2)),
+    }
+    output = run_dir / 'memory_live.json'
+    temporary = output.with_suffix('.json.tmp')
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding='utf-8')
+    temporary.replace(output)
+
+
 def accuracy(logits, labels):
     top5 = logits.topk(min(5, logits.shape[1]), dim=1).indices
     top1_correct = top5[:, 0].eq(labels)
@@ -246,6 +282,10 @@ def main():
             indent=2),
         encoding='utf-8')
 
+    steps_per_epoch = len(train_loader)
+    write_memory_live(
+        run_dir, args, run_name, 0, 0, steps_per_epoch, status='starting')
+
     best_top1 = -1.0
     history = []
     global_start = time.perf_counter()
@@ -273,6 +313,8 @@ def main():
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
+            write_memory_live(
+                run_dir, args, run_name, epoch, step, steps_per_epoch)
             if torch.cuda.max_memory_reserved() > (
                     args.budget_mib * 1024**2):
                 raise RuntimeError(
@@ -340,6 +382,14 @@ def main():
     (run_dir / 'metrics.json').write_text(
         json.dumps(final_metrics, ensure_ascii=False, indent=2),
         encoding='utf-8')
+    write_memory_live(
+        run_dir,
+        args,
+        run_name,
+        args.epochs,
+        len(train_loader),
+        steps_per_epoch,
+        status='completed')
     print(f'Run output: {run_dir}')
 
 

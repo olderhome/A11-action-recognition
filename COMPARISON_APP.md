@@ -20,6 +20,54 @@ http://127.0.0.1:7860
 powershell -ExecutionPolicy Bypass -File .\stop_comparison_app.ps1
 ```
 
+## 边播边持续推理
+
+直接打开专用演示页：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\run_live_demo.ps1 -Device auto
+```
+
+也可以从测试台右上角进入“边播边推理”。视频按原速度循环播放，后台持续使用最近
+64 帧作为滑动窗口，约每 0.8 秒重新执行一次 TSN 与 R(2+1)D 推理。原视频保持完整，
+不叠加文字；右侧信息栏纵向显示两条路线的 Top-1、置信度、耗时、时间窗编号、播放位置
+和 GPU 驻留/峰值。长视频使用 64 帧窗口，短于 64 帧的片段会自动缩短窗口。
+
+## UCF101 数据集批量测试
+
+打开数据集批量页面：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\run_dataset_batch.ps1 -Device auto
+```
+
+页面会显示完整数据规模：101 类、13,320 个视频，其中官方测试集 3,783 个。可选择
+“官方测试集”或“完整 UCF101”，再选择前 30 个、前 100 个或全部。后台按顺序执行
+TSN 与 R(2+1)D，页面持续显示进度、当前视频、两路线一致率、平均置信度、平均耗时和
+最近结果。逐视频结果保存在 `outputs/dataset_batch/<任务编号>/results.csv`。
+
+## 训练显存实时监控
+
+先启动监控页：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\run_memory_monitor.ps1 -Device auto
+```
+
+再在另一个 PowerShell 中启动训练，例如短时演示：
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m a11code.train `
+  --model tsn2d --sampling uniform `
+  --train-limit 32 --val-limit 16 --epochs 1 `
+  --batch-size 1 --grad-accum 8
+```
+
+训练脚本每完成一个 batch 就更新运行目录中的 `memory_live.json`。监控页每秒刷新，
+同时显示 `nvidia-smi` 的整卡显存、CUDA 进程、PyTorch allocated、reserved、
+两者历史峰值和 2 GiB 门禁进度。正式训练使用 `run_full_experiment.ps1` 时也可直接
+打开该监控页，不需要额外插件。
+
 ## 批量实验
 
 按 3 次重复自动运行页面内全部测试视频，并生成 CSV、JSON 和 Markdown 报告：

@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A11 UCF101 数据集批量测试</title>
+  <style>
+    :root {
+      color-scheme:dark; --bg:#101417; --surface:#1a2024; --surface2:#222a2f;
+      --line:#344047; --text:#f1f4f5; --muted:#a8b2b9; --teal:#37b7a5;
+      --orange:#df8e3b; --red:#ef6b6b;
+    }
+    * { box-sizing:border-box; }
+    body {
+      margin:0; color:var(--text); font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;
+      background:radial-gradient(circle at 8% 0%,rgba(55,183,165,.12),transparent 30rem),
+                 radial-gradient(circle at 92% 0%,rgba(223,142,59,.10),transparent 28rem),var(--bg);
+    }
+    .shell { max-width:1260px; margin:0 auto; padding:28px 22px 46px; }
+    .topbar { display:flex; justify-content:space-between; gap:20px; align-items:flex-start; }
+    h1 { margin:0; font-size:clamp(28px,4vw,44px); letter-spacing:-.04em; }
+    .subtitle { color:var(--muted); max-width:880px; margin-top:8px; }
+    nav { display:flex; flex-wrap:wrap; gap:8px; }
+    nav a { color:var(--text); border:1px solid var(--line); background:var(--surface2);
+      border-radius:10px; padding:10px 15px; text-decoration:none; }
+    nav a.active { border-color:var(--teal); color:var(--teal); }
+    .info { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-top:24px; }
+    .card,.panel { border:1px solid var(--line); background:rgba(26,32,36,.9); border-radius:15px; }
+    .card { padding:17px; }
+    .label { color:var(--muted); font-size:12px; }
+    .value { font-size:28px; font-weight:600; margin-top:4px; }
+    .layout { display:grid; grid-template-columns:360px minmax(0,1fr); gap:16px; margin-top:16px; }
+    .panel-inner { padding:18px; }
+    h2 { margin:0 0 12px; font-size:17px; font-weight:500; }
+    label { display:block; color:var(--muted); font-size:13px; margin-top:13px; }
+    select,button {
+      width:100%; margin-top:6px; padding:10px 12px; border-radius:9px;
+      border:1px solid var(--line); background:var(--surface2); color:var(--text); font:inherit;
+    }
+    button { cursor:pointer; }
+    button.primary { background:var(--teal); border-color:var(--teal); color:#06211c; font-weight:600; margin-top:16px; }
+    button.danger { background:var(--red); border-color:var(--red); color:#280a0a; font-weight:600; margin-top:9px; }
+    button:disabled { opacity:.45; cursor:not-allowed; }
+    .note { color:var(--muted); font-size:12px; margin-top:11px; }
+    .progress { display:none; height:15px; border-radius:999px; background:#30383d; overflow:hidden; margin-top:8px; }
+    .progress.visible { display:block; }
+    .progress-fill { width:0; height:100%; background:var(--teal); transition:width .3s; }
+    .metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin-top:16px; }
+    .metric { background:var(--surface2); border-radius:10px; padding:11px; }
+    .metric strong { display:block; font-size:19px; margin-top:3px; font-variant-numeric:tabular-nums; }
+    .status-line { margin-top:12px; color:var(--muted); }
+    table { width:100%; border-collapse:collapse; margin-top:12px; }
+    th,td { text-align:left; border-bottom:1px solid var(--line); padding:9px 7px; font-size:13px; }
+    th { color:var(--muted); font-weight:500; }
+    .ok { color:#7ccf9a; } .bad { color:var(--orange); }
+    .table-wrap { overflow-x:auto; max-height:420px; overflow-y:auto; }
+    .error { color:var(--red); margin-top:10px; white-space:pre-wrap; }
+    @media (max-width:900px) {
+      .topbar { display:block; } nav { margin-top:15px; }
+      .info,.layout { grid-template-columns:1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div>
+        <h1>UCF101 数据集批量测试</h1>
+        <div class="subtitle">
+          除内置演示片段外，恢复目录还包含完整 UCF101。这里可对官方测试集或完整视频集持续批量运行两条路线，
+          并逐条记录预测、置信度、耗时和两路线 Top-1 一致性。
+        </div>
+      </div>
+      <nav>
+        <a href="/">批量对照</a>
+        <a href="/live">边播边推理</a>
+        <a class="active" href="/dataset">数据集批量</a>
+        <a href="/memory">训练显存</a>
+      </nav>
+    </header>
+
+    <section class="info">
+      <div class="card"><div class="label">UCF101 动作类别</div><div class="value" id="classes">--</div></div>
+      <div class="card"><div class="label">完整视频集</div><div class="value" id="videos">--</div></div>
+      <div class="card"><div class="label">官方测试集</div><div class="value" id="test-videos">--</div></div>
+    </section>
+
+    <section class="layout">
+      <aside class="panel">
+        <div class="panel-inner">
+          <h2>创建批量任务</h2>
+          <label for="source">视频来源</label>
+          <select id="source"></select>
+          <label for="limit">测试数量</label>
+          <select id="limit">
+            <option value="30">前 30 个（快速演示）</option>
+            <option value="100">前 100 个</option>
+            <option value="0">全部</option>
+          </select>
+          <button class="primary" id="start">开始批量测试</button>
+          <button class="danger" id="cancel" disabled>停止当前任务</button>
+          <div class="note">
+            全部 UCF101 共 13,320 个视频，两条路线逐一推理会持续较长时间；录屏演示建议先选择 30 个。
+          </div>
+          <div class="error" id="error"></div>
+        </div>
+      </aside>
+
+      <section class="panel">
+        <div class="panel-inner">
+          <h2>任务进度</h2>
+          <div class="status-line" id="status">暂无任务。</div>
+          <div class="progress" id="progress"><div class="progress-fill" id="progress-fill"></div></div>
+          <div class="metrics">
+            <div class="metric"><span class="label">已完成</span><strong id="completed">0 / 0</strong></div>
+            <div class="metric"><span class="label">两路线一致率</span><strong id="agreement">--</strong></div>
+            <div class="metric"><span class="label">失败</span><strong id="failures">0</strong></div>
+          </div>
+          <div class="note" id="summary"></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>#</th><th>UCF101 视频</th><th>TSN Top-1</th><th>R(2+1)D Top-1</th><th>耗时</th></tr></thead>
+              <tbody id="rows"></tbody>
+            </table>
+          </div>
+          <div class="note">
+            当前演示权重是 Kinetics-400 模型，因此这里报告“两路线一致性”和预测分布，不把它误写成正式 UCF101 101 类准确率。
+          </div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script>
+    const state = { jobId: null, polling: null, busy: false };
+    const $ = id => document.getElementById(id);
+    const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({
+      '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+    })[char]);
+    const pct = value => value == null ? '--' : `${(Number(value) * 100).toFixed(1)}%`;
+
+    function setRunning(running) {
+      state.busy = running;
+      $('start').disabled = running;
+      $('cancel').disabled = !running;
+      $('source').disabled = running;
+      $('limit').disabled = running;
+    }
+
+    function render(data) {
+      const statusNames = {
+        idle:'暂无任务', running:'正在批量推理', cancelling:'正在停止',
+        cancelled:'已停止', completed:'全部完成', completed_with_errors:'完成但有失败',
+        failed:'任务失败'
+      };
+      $('status').textContent = `${statusNames[data.status] || data.status}`
+        + (data.current ? ` · 当前：${data.current.relative_path}` : '');
+      $('progress').classList.toggle('visible', data.status !== 'idle');
+      $('progress-fill').style.width = `${data.progress_percent || 0}%`;
+      $('completed').textContent = `${data.completed || 0} / ${data.total || 0}`;
+      $('agreement').textContent = data.agreement_percent == null
+        ? '--' : `${Number(data.agreement_percent).toFixed(1)}%`;
+      $('failures').textContent = data.failures || 0;
+      $('summary').textContent = data.completed
+        ? `平均置信度：TSN ${pct(data.mean_tsn_confidence)} · R(2+1)D ${pct(data.mean_r2plus1d_confidence)}；`
+          + `平均单视频耗时：TSN ${Number(data.mean_tsn_seconds).toFixed(3)}s · R(2+1)D ${Number(data.mean_r2plus1d_seconds).toFixed(3)}s`
+        : '';
+      const recent = data.recent || [];
+      $('rows').innerHTML = recent.map(row => `<tr>
+        <td>${row.index}</td>
+        <td title="${esc(row.relative_path)}">${esc(row.class_name)} / ${esc(row.relative_path.split('/').pop())}</td>
+        <td>${esc(row.tsn_top1)}</td>
+        <td>${esc(row.r2plus1d_top1)}</td>
+        <td>${Number(row.item_seconds || 0).toFixed(2)}s</td>
+      </tr>`).join('');
+      setRunning(['running','cancelling'].includes(data.status));
+    }
+
+    async function poll() {
+      try {
+        const query = state.jobId ? `?job_id=${encodeURIComponent(state.jobId)}` : '';
+        const response = await fetch(`/api/dataset-batch/status${query}`, {cache:'no-store'});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || '读取任务失败');
+        render(data);
+        if (['running','cancelling'].includes(data.status)) {
+          state.polling = setTimeout(poll, 800);
+        }
+      } catch (error) {
+        $('error').textContent = error.message;
+        setRunning(false);
+      }
+    }
+
+    async function start() {
+      $('error').textContent = '';
+      try {
+        const response = await fetch('/api/dataset-batch/start', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({source:$('source').value, limit:Number($('limit').value)})
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || '启动失败');
+        state.jobId = data.job_id;
+        render(data);
+        if (state.polling) clearTimeout(state.polling);
+        state.polling = setTimeout(poll, 500);
+      } catch (error) {
+        $('error').textContent = error.message;
+        setRunning(false);
+      }
+    }
+
+    async function cancel() {
+      if (!state.jobId) return;
+      try {
+        const response = await fetch('/api/dataset-batch/cancel', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({job_id:state.jobId})
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || '停止失败');
+        render(data);
+      } catch (error) {
+        $('error').textContent = error.message;
+      }
+    }
+
+    async function initialize() {
+      try {
+        const info = await fetch('/api/dataset-info').then(response => response.json());
+        if (!info.available) throw new Error('完整 UCF101 视频目录不可用');
+        $('classes').textContent = info.classes;
+        $('videos').textContent = info.videos.toLocaleString();
+        $('test-videos').textContent = info.official_test_videos.toLocaleString();
+        $('source').innerHTML = info.sources.map(item =>
+          `<option value="${esc(item.id)}">${esc(item.name)}（${item.count.toLocaleString()}）</option>`
+        ).join('');
+      } catch (error) {
+        $('error').textContent = error.message;
+      }
+      $('start').addEventListener('click', start);
+      $('cancel').addEventListener('click', cancel);
+      await poll();
+    }
+    initialize();
+  </script>
+</body>
+</html>

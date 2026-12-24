@@ -15,6 +15,8 @@ mmaction2-main/outputs/
 results/features/
 results/feature_pipeline/*/features/
 results/runs/*/best.pth
+results/runs/**/memory_live.json
+results/runs/**/memory_live.json.tmp
 results/**/*.pth
 results/**/*.npy
 results/data/*.pkl

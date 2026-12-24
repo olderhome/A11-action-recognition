@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A11 训练显存实时监控</title>
+  <style>
+    :root {
+      color-scheme:dark; --bg:#101417; --surface:#1a2024; --surface2:#222a2f;
+      --line:#344047; --text:#f1f4f5; --muted:#a8b2b9; --teal:#37b7a5;
+      --orange:#df8e3b; --red:#ef6b6b; --blue:#6ba7e8;
+    }
+    * { box-sizing:border-box; }
+    body {
+      margin:0; color:var(--text); font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;
+      background:radial-gradient(circle at 8% 0%,rgba(55,183,165,.12),transparent 30rem),
+                 radial-gradient(circle at 92% 0%,rgba(239,107,107,.10),transparent 28rem),var(--bg);
+    }
+    .shell { max-width:1240px; margin:0 auto; padding:28px 22px 46px; }
+    .topbar { display:flex; justify-content:space-between; align-items:flex-start; gap:20px; }
+    h1 { margin:0; font-size:clamp(28px,4vw,44px); letter-spacing:-.04em; }
+    .subtitle { color:var(--muted); margin-top:8px; max-width:850px; }
+    nav { display:flex; gap:8px; flex-wrap:wrap; }
+    nav a { color:var(--text); border:1px solid var(--line); background:var(--surface2);
+      border-radius:10px; padding:10px 15px; text-decoration:none; }
+    nav a.active { border-color:var(--teal); color:var(--teal); }
+    .cards { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-top:24px; }
+    .card,.panel { border:1px solid var(--line); background:rgba(26,32,36,.9); border-radius:15px; }
+    .card { padding:16px; min-height:112px; }
+    .label { color:var(--muted); font-size:12px; }
+    .value { margin-top:6px; font-size:25px; font-weight:600; font-variant-numeric:tabular-nums; }
+    .sub { color:var(--muted); font-size:12px; margin-top:4px; }
+    .grid { display:grid; grid-template-columns:minmax(0,1.65fr) minmax(290px,.75fr); gap:16px; margin-top:16px; }
+    .panel-inner { padding:18px; }
+    h2 { margin:0 0 12px; font-size:17px; font-weight:500; }
+    .gate-head { display:flex; justify-content:space-between; align-items:baseline; }
+    .gate-value { font-size:19px; font-variant-numeric:tabular-nums; }
+    .gate-track { height:15px; border-radius:999px; background:#30383d; overflow:hidden; margin-top:10px; }
+    .gate-fill { height:100%; width:0; background:var(--teal); transition:width .35s,background .35s; }
+    canvas { display:block; width:100%; height:260px; margin-top:12px; border-radius:10px; background:#11161a; }
+    .status { display:inline-flex; align-items:center; gap:7px; color:var(--muted); font-size:13px; }
+    .dot { width:9px; height:9px; border-radius:50%; background:#69747b; }
+    .dot.live { background:var(--teal); box-shadow:0 0 10px rgba(55,183,165,.75); }
+    table { width:100%; border-collapse:collapse; margin-top:6px; }
+    th,td { text-align:left; border-bottom:1px solid var(--line); padding:8px 6px; font-size:13px; }
+    th { color:var(--muted); font-weight:500; }
+    .empty { color:var(--muted); padding:20px 0; }
+    .note { color:var(--muted); font-size:12px; margin-top:10px; }
+    @media (max-width:900px) {
+      .topbar { display:block; } nav { margin-top:15px; }
+      .cards { grid-template-columns:repeat(2,minmax(0,1fr)); }
+      .grid { grid-template-columns:1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div>
+        <h1>训练显存实时监控</h1>
+        <div class="subtitle">
+          同时显示整卡内存、CUDA 进程，以及训练进程写入的 PyTorch allocated / reserved 峰值。
+          2 GiB 训练门槛按后两项判断，而不是按整卡所有进程的总使用量判断。
+        </div>
+      </div>
+      <nav>
+        <a href="/">批量对照</a>
+        <a href="/live">边播边推理</a>
+        <a href="/dataset">数据集批量</a>
+        <a class="active" href="/memory">训练显存</a>
+      </nav>
+    </header>
+
+    <section class="cards">
+      <div class="card"><div class="label">GPU 整卡已用</div><div class="value" id="gpu-used">--</div><div class="sub" id="gpu-meta">等待采样</div></div>
+      <div class="card"><div class="label">PyTorch 当前 allocated</div><div class="value" id="allocated">--</div><div class="sub" id="epoch-step">等待训练进程</div></div>
+      <div class="card"><div class="label">PyTorch 当前 reserved</div><div class="value" id="reserved">--</div><div class="sub">CUDA 缓存分配器实际预留</div></div>
+      <div class="card"><div class="label">2 GiB 预算余量</div><div class="value" id="headroom">--</div><div class="sub" id="run-status">未检测到训练</div></div>
+    </section>
+
+    <section class="panel" style="margin-top:16px">
+      <div class="panel-inner">
+        <div class="gate-head">
+          <div><h2 style="margin:0">2 GiB 双峰值门禁</h2><div class="note" style="margin-top:3px">以 max(allocated peak, reserved peak) 判断</div></div>
+          <div class="gate-value" id="gate-value">-- / 2048 MiB</div>
+        </div>
+        <div class="gate-track"><div class="gate-fill" id="gate-fill"></div></div>
+      </div>
+    </section>
+
+    <section class="grid">
+      <div class="panel">
+        <div class="panel-inner">
+          <h2>显存曲线</h2>
+          <canvas id="chart" width="1100" height="360"></canvas>
+          <div class="note">青线为训练 reserved；橙线为 allocated；红虚线为 2048 MiB 上限。</div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-inner">
+          <h2>实时状态</h2>
+          <div class="status"><span class="dot" id="live-dot"></span><span id="live-text">等待连接</span></div>
+          <div id="run-info" class="empty">启动训练后，这里会显示模型、采样策略、epoch 和 step。</div>
+          <h2 style="margin-top:18px">GPU 进程</h2>
+          <div id="processes" class="empty">当前没有采样到 CUDA 进程。</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({
+      '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+    })[char]);
+    const canvas = document.getElementById('chart');
+    const context = canvas.getContext('2d');
+
+    const fmt = value => value == null || Number.isNaN(Number(value))
+      ? '--' : `${Number(value).toFixed(1)} MiB`;
+
+    function drawChart(samples) {
+      const width = canvas.width;
+      const height = canvas.height;
+      context.clearRect(0, 0, width, height);
+      const values = samples.flatMap(row => [row.allocated_mib, row.reserved_mib])
+        .filter(value => value != null).map(Number);
+      const upper = Math.max(2200, ...values) * 1.08;
+      const left = 62, right = 20, top = 22, bottom = 42;
+      const plotW = width - left - right;
+      const plotH = height - top - bottom;
+      const y = value => top + plotH * (1 - value / upper);
+
+      context.font = '14px Segoe UI';
+      context.lineWidth = 1;
+      context.fillStyle = '#9faab1';
+      context.strokeStyle = '#2a3338';
+      for (let tick = 0; tick <= 4; tick++) {
+        const value = upper * tick / 4;
+        const py = y(value);
+        context.beginPath(); context.moveTo(left, py); context.lineTo(width-right, py); context.stroke();
+        context.fillText(`${Math.round(value)}`, 12, py + 5);
+      }
+
+      const gateY = y(2048);
+      context.save();
+      context.strokeStyle = '#ef6b6b';
+      context.setLineDash([9, 7]);
+      context.beginPath(); context.moveTo(left, gateY); context.lineTo(width-right, gateY); context.stroke();
+      context.restore();
+      context.fillStyle = '#ef9a9a';
+      context.fillText('2 GiB', width - 62, gateY - 7);
+
+      const drawLine = (key, color) => {
+        const points = samples.map((row, index) => ({row, index}))
+          .filter(item => item.row[key] != null);
+        if (!points.length) return;
+        context.strokeStyle = color; context.lineWidth = 2.3; context.beginPath();
+        points.forEach((item, pointIndex) => {
+          const px = left + (points.length === 1 ? plotW : plotW * pointIndex / (points.length - 1));
+          const py = y(Number(item.row[key]));
+          if (pointIndex === 0) context.moveTo(px, py); else context.lineTo(px, py);
+        });
+        context.stroke();
+      };
+      drawLine('reserved_mib', '#37b7a5');
+      drawLine('allocated_mib', '#df8e3b');
+
+      if (!samples.length) {
+        context.fillStyle = '#a8b2b9';
+        context.font = '18px Segoe UI';
+        context.fillText('等待训练数据…', width/2 - 70, height/2);
+      }
+    }
+
+    function render(data) {
+      const gpu = data.gpu || {}, train = data.training || {};
+      document.getElementById('gpu-used').textContent = fmt(gpu.used_mib);
+      document.getElementById('gpu-meta').textContent = gpu.available
+        ? `${Number(gpu.total_mib || 0).toFixed(0)} MiB · GPU ${Number(gpu.utilization_percent || 0).toFixed(0)}% · ${gpu.temperature_c ?? '--'}°C`
+        : '未检测到 nvidia-smi';
+
+      const allocated = train.allocated_mib;
+      const reserved = train.reserved_mib;
+      const maxAllocated = train.max_allocated_mib;
+      const maxReserved = train.max_reserved_mib;
+      document.getElementById('allocated').textContent = fmt(allocated);
+      document.getElementById('reserved').textContent = fmt(reserved);
+      const peak = Math.max(Number(maxAllocated || 0), Number(maxReserved || 0));
+      const budget = Number(train.budget_mib || 2048);
+      document.getElementById('headroom').textContent = train.available
+        ? `${(budget - peak).toFixed(1)} MiB` : '--';
+      document.getElementById('epoch-step').textContent = train.available
+        ? `Epoch ${train.epoch ?? '--'} · Step ${train.step ?? '--'}`
+        : '等待训练进程';
+
+      const ratio = Math.min(1, peak / budget);
+      const gateFill = document.getElementById('gate-fill');
+      gateFill.style.width = `${ratio * 100}%`;
+      gateFill.style.background = ratio >= 1 ? '#ef6b6b' : ratio >= .85 ? '#df8e3b' : '#37b7a5';
+      document.getElementById('gate-value').textContent = train.available
+        ? `${peak.toFixed(1)} / ${budget.toFixed(0)} MiB` : '-- / 2048 MiB';
+
+      const live = train.available && train.mode === 'live' && !train.stale;
+      document.getElementById('live-dot').classList.toggle('live', live);
+      document.getElementById('live-text').textContent = live
+        ? '训练实时数据更新中' : train.mode === 'history'
+          ? '当前显示最近一次完成训练的历史峰值' : '等待训练进程写入数据';
+      document.getElementById('run-status').textContent = live
+        ? 'LIVE 实时' : train.mode === 'history' ? '历史记录' : '未检测到训练';
+
+      document.getElementById('run-info').innerHTML = train.available ? `
+        <table>
+          <tr><th>模型</th><td>${esc(train.model || '--')}</td></tr>
+          <tr><th>采样</th><td>${esc(train.sampling || '--')}</td></tr>
+          <tr><th>种子</th><td>${esc(train.seed ?? '--')}</td></tr>
+          <tr><th>allocated 峰值</th><td>${fmt(maxAllocated)}</td></tr>
+          <tr><th>reserved 峰值</th><td>${fmt(maxReserved)}</td></tr>
+          <tr><th>训练目录</th><td>${esc(train.run_dir || '--')}</td></tr>
+        </table>
+      ` : '启动训练后，这里会显示模型、采样策略、epoch 和 step。';
+
+      const processes = data.processes || [];
+      document.getElementById('processes').innerHTML = processes.length ? `
+        <table><thead><tr><th>PID</th><th>进程</th><th>显存</th></tr></thead><tbody>
+        ${processes.map(row => `<tr>
+          <td>${esc(row.pid)}</td><td title="${esc(row.path)}">${esc(row.name)}</td>
+          <td>${Number(row.used_mib || 0).toFixed(0)} MiB</td>
+        </tr>`).join('')}</tbody></table>
+      ` : '当前没有采样到 CUDA 进程。';
+
+      drawChart(data.samples || []);
+    }
+
+    async function poll() {
+      try {
+        const response = await fetch('/api/memory', {cache:'no-store'});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || '采样失败');
+        render(data);
+      } catch (error) {
+        document.getElementById('live-text').textContent = `采样失败：${error.message}`;
+      }
+      setTimeout(poll, 1000);
+    }
+
+    window.addEventListener('resize', () => {
+      const ratio = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      canvas.width = Math.max(720, Math.floor(rect.width * ratio));
+      canvas.height = Math.floor(260 * ratio);
+    });
+    poll();
+  </script>
+</body>
+</html>
